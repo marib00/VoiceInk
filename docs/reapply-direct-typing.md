@@ -2,8 +2,8 @@
 
 Playbook for an AI agent. The fork `marib00/VoiceInk` must always provide two things on top of `Beingpax/VoiceInk`:
 
-1. **Remote desktop typing**: dictated text reaches RDP / VM windows as real key codes. Upstream ships this since **2.25** as the **Remote Desktop Typing** paste method (`PasteMethod.remoteTyping`, `RemoteTextTyper`). The fork no longer carries paste code.
-2. **Left/right modifier shortcuts**: shortcuts can require a specific side (`Left ⌘ + Space`, `Left ⌃ + Right ⌥`, `Right ⌥ + Mouse 4`). Upstream only distinguishes sides for **single-modifier** shortcuts (`Right ⌘` alone). The fork carries one commit for the rest.
+1. **Remote desktop typing**: dictated text reaches RDP / VM windows as real key codes. Upstream ships this since **2.25** as the **Remote Desktop Typing** paste method (`PasteMethod.remoteTyping`, `RemoteTextTyper`). The fork keeps that key-code path only when the frontmost app is a remote viewer. Every other app gets one Unicode character at a time, because a 20-character Unicode chunk can be inserted before the caret moves and splices later text into an earlier word.
+2. **Left/right modifier shortcuts**: shortcuts can require a specific side (`Left ⌘ + Space`, `Left ⌃ + Right ⌥`, `Right ⌥ + Mouse 4`). Upstream only distinguishes sides for **single-modifier** shortcuts (`Right ⌘` alone). The fork carries one commit for the rest, plus the paste routing above.
 
 **Never push to upstream.** Do not `git push origin`, `git push upstream`, or write to `Beingpax/VoiceInk` in any way (no PRs, merges, review requests). Push **only** to `fork` (`marib00/VoiceInk`).
 
@@ -11,13 +11,13 @@ Do **not** add `Co-authored-by: Cursor` (or any Cursor trailer) to commits. If `
 
 Last verified: VoiceInk **2.30** (`origin/main` `baf4556c`). Built Release with Xcode 27 beta (`Xcode-beta.app`, `27A5218g`) plus Metal toolchain `27.1.5218.8`, using the two local dependency workarounds in section 5. Signed with the Apple Development identity and installed as `/Applications/VoiceInk.app` (previous build kept as `VoiceInk.prev.app`).
 
-History: the fork carried its own "Direct Typing" (real key codes) through 2.21 (last commit `8c1fdd0`). Upstream 2.25 added both **Direct Typing** (Unicode events — types `a` in RDP) and **Remote Desktop Typing** (real key codes — the fork's old behavior). The raw value `directTyping` therefore changed meaning; see section 5.
+History: the fork carried its own "Direct Typing" (real key codes) through 2.21 (last commit `8c1fdd0`). Upstream 2.25 added both **Direct Typing** (Unicode chunks on the space key — a remote window mangles the join between chunks) and **Remote Desktop Typing** (real key codes — the fork's old behavior). The raw value `directTyping` therefore changed meaning; see section 5. The paste routing is in the working tree and is not on `fork/feature/paste-method-remote-desktop` until it is committed.
 
 Remotes and branch:
 
 - `origin` / `upstream` → `https://github.com/Beingpax/VoiceInk.git` (**fetch only**)
 - `fork` → `https://github.com/marib00/VoiceInk.git` (**only push target**)
-- Branch: `feature/paste-method-remote-desktop` (historic name; now holds the left/right modifier commit)
+- Branch: `feature/paste-method-remote-desktop` (historic name; holds the left/right modifier commit, and the paste routing once that is committed)
 
 ## 1. Gates (mandatory, before any reset)
 
@@ -35,8 +35,28 @@ git show origin/main:VoiceInk/Infrastructure/SystemIntegration/Paste/PasteMethod
 git show origin/main:VoiceInk/Infrastructure/SystemIntegration/Paste/RemoteTextTyper.swift | head -40
 ```
 
-- `PasteMethod` has `case remoteTyping` and `RemoteTextTyper` posts real key codes with real Shift down/up → **nothing to do for paste**.
+- `PasteMethod` has `case remoteTyping` and `RemoteTextTyper` posts real key codes with real Shift down/up → keep that path for remote viewers, then re-apply the fork's routing (below) if the reset removed it.
 - `remoteTyping` is gone and nothing else posts real key codes → restore the fork implementation from `8c1fdd0` (appendix A). Do not open a PR upstream.
+
+The fork routing, which upstream does not have:
+
+- `RemoteTextTyper.needsHardwareKeys` matches the frontmost bundle id against the viewer list in `RemoteTextTyper.swift` (Windows App `com.microsoft.rdc`, Parallels, VMware, VirtualBox, VNC Viewer, AnyDesk, Quest Remote Desktop, Screen Sharing, and the others in that list).
+- A match uses `RemoteTextTyper.type` (real key codes). The text is first rewritten by `textForTyping` to characters the current layout can type.
+- Any other app, or a viewer whose key map cannot be built, uses `DirectTextTyper.typeCharacterwise`: one Unicode character, then 12 ms. The transcript is not rewritten to the key-code alphabet.
+- Upstream Direct Typing (`DirectTextTyper.type`) still posts 20-character Unicode chunks on the space key. Do not use that path for local delivery under the Remote Desktop Typing setting.
+- A remote viewer missing from the list gets characterwise Unicode and will mangle the text. Add its bundle id to `hardwareKeyBundleMarkers` rather than sending key codes to every app.
+
+Re-apply after the reset in section 2. The left/right cherry-pick does not include these files until they are in the fork commit:
+
+```bash
+# backup/YYYYMMDD is the branch created in section 2, from the working tree before the reset
+git checkout backup/YYYYMMDD -- \
+  VoiceInk/Infrastructure/SystemIntegration/Paste/CursorPaster.swift \
+  VoiceInk/Infrastructure/SystemIntegration/Paste/DirectTextTyper.swift \
+  VoiceInk/Infrastructure/SystemIntegration/Paste/RemoteTextTyper.swift
+```
+
+If those files on the backup already contain the routing, that checkout is enough. If upstream changed `CursorPaster.swift` since the backup, port the routing by hand instead of overwriting the new upstream file: `resolvedDelivery` chooses hardware keys or `localCharacters`, and `deliverText` is only used for the hardware and clipboard methods.
 
 Requirements for any remote typing implementation (check upstream against these after big paste changes):
 
@@ -90,7 +110,7 @@ git cherry-pick --no-commit "$LR"
 # or, for uncommitted work: git diff > /tmp/lr.patch (before reset) and git apply --3way /tmp/lr.patch
 ```
 
-Files: `VoiceInk/Features/Shortcuts/{Models/Shortcut.swift, Coordination/ShortcutMonitor.swift, State/ShortcutValidator.swift, Views/ShortcutRecorder.swift}`, `scripts/check-shortcut-sides.swift`, and this playbook. Conflicts are expected in `Shortcut.swift` whenever upstream touches shortcut matching.
+Files: `VoiceInk/Features/Shortcuts/{Models/Shortcut.swift, Coordination/ShortcutMonitor.swift, State/ShortcutValidator.swift, Views/ShortcutRecorder.swift}`, `scripts/check-shortcut-sides.swift`, and this playbook. Conflicts are expected in `Shortcut.swift` whenever upstream touches shortcut matching. The paste files are restored separately, in section 1a; the left/right cherry-pick does not carry them.
 
 ### Required behavior
 
@@ -207,7 +227,7 @@ ditto .local-build/Build/Products/Release/VoiceInk.app /Applications/VoiceInk.ap
 xattr -cr /Applications/VoiceInk.app
 ```
 
-**Paste method migration** (only needed once per machine that ran the fork ≤2.21): the fork's old `directTyping` value now selects upstream's Unicode Direct Typing, which types `a` in RDP. Switch it before launching:
+**Paste method migration** (only needed once per machine that ran the fork ≤2.21): the fork's old `directTyping` value now selects upstream's Unicode Direct Typing, which mangles text in a remote window. Switch it before launching:
 
 ```bash
 [ "$(defaults read com.prakashjoshipax.VoiceInk pasteMethod 2>/dev/null)" = directTyping ] \
@@ -224,6 +244,7 @@ If the signing identity changed (e.g. ad-hoc → Apple Development), macOS asks 
 - Settings → Shortcuts: record `Left ⌘ + Space` (display shows `Left ⌘ + Space`). It fires with left ⌘ only. Record `Right ⌘ + Space` for another action; no conflict warning.
 - Record a single `Right ⌘` shortcut; it still works and shows `Right ⌘`.
 - Settings → Paste method = **Remote Desktop Typing**; dictate into an RDP/VM window: correct letters, capitals, punctuation, newlines.
+- Same paste method, dictate a sentence into a local text field: words stay in order, and a word is not split by a later fragment. The paste log line should show `delivery=localCharacters` for the local app and `delivery=remoteTyping` for the remote viewer.
 
 ### Build errors seen (handle in this order)
 
@@ -244,10 +265,10 @@ Run long builds in a foreground/background shell that outlives the tool call; a 
 
 ## 6. Commit and push (fork only)
 
-One commit on top of `origin/main`: the four Shortcuts files, `scripts/check-shortcut-sides.swift`, and this playbook. Message focused on why.
+One commit on top of `origin/main`: the four Shortcuts files, `RemoteTextTyper.swift`, `CursorPaster.swift`, and `DirectTextTyper.swift` (hardware keys only for remote viewers; local apps get one character at a time), `scripts/check-shortcut-sides.swift`, and this playbook. Message focused on why.
 
 ```bash
-git add VoiceInk/Features/Shortcuts scripts/check-shortcut-sides.swift docs/reapply-direct-typing.md
+git add VoiceInk/Features/Shortcuts VoiceInk/Infrastructure/SystemIntegration/Paste/RemoteTextTyper.swift VoiceInk/Infrastructure/SystemIntegration/Paste/CursorPaster.swift VoiceInk/Infrastructure/SystemIntegration/Paste/DirectTextTyper.swift scripts/check-shortcut-sides.swift docs/reapply-direct-typing.md
 git status --short   # nothing else staged
 TREE=$(git write-tree)
 NEW=$(git commit-tree "$TREE" -p "$(git rev-parse HEAD)" -F /tmp/voiceink-commit-msg.txt)
@@ -271,7 +292,8 @@ Optionally push backup branches to `fork` too. Never to `origin` / `upstream`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Every RDP character is `a` | Unicode typing (`directTyping` since 2.25) | Paste method **Remote Desktop Typing** (`remoteTyping`); migrate defaults (section 5) |
+| Every RDP character is `a`, or a remote sentence is smashed at chunk joins | Unicode typing reached the remote window | Paste method **Remote Desktop Typing**, and the viewer's bundle id must match `hardwareKeyBundleMarkers` (section 1a) |
+| Local words spliced, as in `produc propagation took maing` | A 20-character Unicode chunk was inserted before the caret moved | Local delivery must be `typeCharacterwise`, not `DirectTextTyper.type` (section 1a) |
 | Sided shortcut never fires / never releases | Upstream call site compares `normalizedModifierFlags` (sides stripped) with `shortcut.modifierFlags` (sides kept) | Call-site audit (section 3) |
 | `Right ⌘` default shortcut shows as changed | Single-modifier shortcut stored with side bits | Strip sides in `init` for concrete modifier key codes |
 | Left ⌘ fires `Right ⌘` shortcut | Lost upstream `modifierKeyIsDown` check during conflict resolution | Keep it in `matchesModifierEvent` / `shouldReleaseModifierEvent` |
@@ -292,4 +314,4 @@ Port by hand from `git show 8c1fdd0` (2.21 layout under `VoiceInk/Infrastructure
 
 - Pushing, merging, or opening PRs against `Beingpax/VoiceInk`.
 - Menu-bar / activation-policy fixes.
-- Changing Default, AppleScript, Direct Typing, or Remote Desktop Typing behavior when upstream already meets section 1a.
+- Sending hardware key codes to local apps, or 20-character Unicode chunks to local apps, under the Remote Desktop Typing setting. The fork routing in section 1a is the intended behavior even though upstream's Remote Desktop Typing already posts real key codes.
